@@ -9,3 +9,6 @@ sounddevice>=0.5
 
 # Offline neural text-to-speech (Kokoro-82M ONNX)
 kokoro-onnx>=0.7.0
+
+# Skill files
+PyYAML>=6.0

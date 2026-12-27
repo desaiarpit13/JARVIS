@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 
 import config  # noqa: E402
 from core.assistant import Assistant  # noqa: E402
+from core.vad import EndOfSpeechDetector  # noqa: E402
 from core.windows import (  # noqa: E402
     ActionRequest,
     ActionStatus,
@@ -24,6 +25,8 @@ from core.windows import (  # noqa: E402
     BrightnessController,
     CommandRunner,
     FileManager,
+    PowerCapabilities,
+    PowerController,
     VolumeController,
     WindowsControlError,
     WindowsController,
@@ -299,8 +302,11 @@ class SystemControlTests(unittest.TestCase):
 
         def fake_runner(script, env_vars, _timeout):
             if env_vars and "JARVIS_BRIGHTNESS" in env_vars:
-                state["level"] = int(env_vars["JARVIS_BRIGHTNESS"])
-                return subprocess.CompletedProcess(script, 0, stdout="", stderr="")
+                old, delta = state["level"], env_vars["JARVIS_BRIGHTNESS_DELTA"]
+                want = old + int(delta) if delta else int(env_vars["JARVIS_BRIGHTNESS"])
+                state["level"] = max(0, min(100, want))
+                return subprocess.CompletedProcess(
+                    script, 0, stdout=f"{old} {state['level']} {state['level']}\n", stderr="")
             return subprocess.CompletedProcess(script, 0, stdout=f"{state['level']}\n", stderr="")
 
         br = BrightnessController(runner=fake_runner, default_step=15)
@@ -328,7 +334,7 @@ class SystemControlTests(unittest.TestCase):
     def test_brightness_verification_mismatch_and_timeout(self) -> None:
         def stuck_runner(script, env_vars, _timeout):
             if env_vars and "JARVIS_BRIGHTNESS" in env_vars:
-                return subprocess.CompletedProcess(script, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(script, 0, stdout="40 80 40\n", stderr="")
             return subprocess.CompletedProcess(script, 0, stdout="40\n", stderr="")
 
         res = BrightnessController(runner=stuck_runner).set_brightness(80)
@@ -438,14 +444,16 @@ class CommandRunnerTests(unittest.TestCase):
                 or subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             )
         )
+        # Power-managed commands refuse direct shell/subprocess execution and require confirmation.
         first = runner.run("restart_pc")
         self.assertFalse(first.ok)
         self.assertTrue(first.requires_confirmation)
         self.assertEqual(executed, [])
 
         second = runner.run("restart_pc", confirmed=True)
-        self.assertTrue(second.ok)
-        self.assertEqual(executed, [["shutdown.exe", "/r", "/t", "30"]])
+        self.assertFalse(second.ok)
+        self.assertEqual(second.failure_reason, "power_controller_required")
+        self.assertEqual(executed, [])
 
     def test_handles_command_timeout_and_nonzero_exit(self) -> None:
         def timeout_run(_argv, _t):
@@ -546,109 +554,142 @@ class RouterAndAssistantTests(unittest.TestCase):
         _pump_until(lambda: assistant.states.state is AssistantState.LISTENING)
         assistant.toggle_listening()
 
-    def test_lock_screen_executes_immediately_without_confirmation(self) -> None:
-        executed: list[list[str]] = []
-        controller = WindowsController(
-            commands=CommandRunner(
-                runner=lambda argv, _t: (
-                    executed.append(argv)
-                    or subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+    def _make_fake_power(self, calls: list[str]) -> PowerController:
+        class _FakePowerBackend:
+            def get_capabilities(self):
+                return PowerCapabilities(
+                    sleep_supported=True,
+                    hibernate_supported=True,
+                    hibernate_file_present=True,
+                    hibernate_enabled_policy=True,
                 )
-            )
-        )
+
+            def shutdown(self, delay_s: int = 15):
+                calls.append(f"shutdown:{delay_s}")
+
+            def restart(self, delay_s: int = 15):
+                calls.append(f"restart:{delay_s}")
+
+            def sleep(self):
+                calls.append("sleep")
+
+            def hibernate(self):
+                calls.append("hibernate")
+
+            def lock(self):
+                calls.append("lock")
+
+            def abort_shutdown(self):
+                calls.append("abort")
+
+        return PowerController(backend=_FakePowerBackend(), shutdown_delay_s=15)
+
+    def test_lock_screen_requires_confirmation_before_locking(self) -> None:
+        calls: list[str] = []
+        controller = WindowsController(power=self._make_fake_power(calls))
         states = StateManager()
         replies: list[str] = []
         with patch.object(config, "THINKING_MIN_MS", 20), \
-                patch.object(config, "SPEAKING_HOLD_MS", 20):
+                patch.object(config, "SPEAKING_HOLD_MS", 20), \
+                patch.object(config, "POWER_CONFIRM_POST_TTS_DELAY_S", 0.01):
             assistant = Assistant(states, windows_controller=controller)
             assistant.reply.connect(replies.append)
             self._run_spoken_phrase(assistant, "lock my screen, please")
             self.assertTrue(_pump_until(lambda: len(replies) == 1))
-            self.assertEqual(executed, [["rundll32.exe", "user32.dll,LockWorkStation"]])
-            self.assertNotIn("yes to confirm", replies[0].lower())
+            self.assertIn("yes or no", replies[0].lower())
+            self.assertEqual(calls, [])
             assistant.shutdown()
 
-    def test_assistant_confirmation_flow_approve_and_cancel(self) -> None:
-        executed: list[list[str]] = []
-        controller = WindowsController(
-            commands=CommandRunner(
-                runner=lambda argv, _t: (
-                    executed.append(argv)
-                    or subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-                )
-            )
+    def _always_speech_eos(self) -> EndOfSpeechDetector:
+        return EndOfSpeechDetector(
+            threshold=0.5, min_speech_ms=0, end_silence_s=0.3,
+            no_speech_timeout_s=5.0, prob_fn=lambda _b: 0.95,
         )
+
+    def test_assistant_confirmation_flow_approve_and_cancel(self) -> None:
+        calls: list[str] = []
+        controller = WindowsController(power=self._make_fake_power(calls))
         states = StateManager()
         replies: list[str] = []
         with patch.object(config, "THINKING_MIN_MS", 20), \
-                patch.object(config, "SPEAKING_HOLD_MS", 20):
-            assistant = Assistant(states, windows_controller=controller)
+                patch.object(config, "SPEAKING_HOLD_MS", 20), \
+                patch.object(config, "POWER_CONFIRM_POST_TTS_DELAY_S", 0.01):
+            assistant = Assistant(
+                states,
+                windows_controller=controller,
+                eos_factory=self._always_speech_eos,
+            )
             assistant.reply.connect(replies.append)
 
             # First say "restart pc" -> must ask for confirmation, NOT execute.
             self._run_spoken_phrase(assistant, "restart pc")
             self.assertTrue(_pump_until(lambda: len(replies) == 1))
-            self.assertIn("yes to confirm", replies[0].lower())
-            self.assertEqual(executed, [])
-            self.assertTrue(_pump_until(lambda: states.state is AssistantState.IDLE))
+            self.assertIn("yes or no", replies[0].lower())
+            self.assertEqual(calls, [])
 
-            # Say "no" -> cancel without executing.
-            self._run_spoken_phrase(assistant, "no")
+            # Automatically enters confirmation listening with "no" -> cancels cleanly.
+            assistant._source_factory = lambda: FakeAudioSource([_pcm_block(1200)])
+            assistant.recognizer = FakeRecognizer(
+                loaded=True, stream_factory=lambda _r: FakeStream(phrases=[("phrase", "no")]))
+            self.assertTrue(_pump_until(
+                lambda: assistant._confirm_listen_token is not None and states.state is AssistantState.LISTENING,
+                timeout=1.0,
+            ))
+            assistant.stop()
             self.assertTrue(_pump_until(lambda: len(replies) == 2))
-            self.assertIn("cancelled", replies[1].lower())
-            self.assertEqual(executed, [])
+            self.assertEqual(replies[1], "Restart cancelled.")
+            self.assertEqual(calls, [])
             self.assertTrue(_pump_until(lambda: states.state is AssistantState.IDLE))
 
-            # Ask again, then say "yes" -> executes once.
+            # Ask again, then say "yes" -> executes once via Win32 backend.
             self._run_spoken_phrase(assistant, "restart pc")
             self.assertTrue(_pump_until(lambda: len(replies) == 3))
-            self.assertTrue(_pump_until(lambda: states.state is AssistantState.IDLE))
 
-            self._run_spoken_phrase(assistant, "yes")
-            self.assertTrue(_pump_until(lambda: len(replies) == 4))
-            self.assertEqual(executed, [["shutdown.exe", "/r", "/t", "30"]])
+            assistant._source_factory = lambda: FakeAudioSource([_pcm_block(1200)])
+            assistant.recognizer = FakeRecognizer(
+                loaded=True, stream_factory=lambda _r: FakeStream(phrases=[("phrase", "yes")]))
+            self.assertTrue(_pump_until(
+                lambda: assistant._confirm_listen_token is not None and states.state is AssistantState.LISTENING,
+                timeout=1.0,
+            ))
+            assistant.stop()
+            self.assertTrue(_pump_until(lambda: len(calls) == 1, timeout=2.0))
+            self.assertEqual(calls, ["restart:15"])
             assistant.shutdown()
 
     def test_confirmation_survives_slow_transcription_after_user_starts(self) -> None:
-        executed: list[list[str]] = []
-        controller = WindowsController(
-            commands=CommandRunner(
-                runner=lambda argv, _t: (
-                    executed.append(argv)
-                    or subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-                )
-            )
-        )
+        calls: list[str] = []
+        controller = WindowsController(power=self._make_fake_power(calls))
         states = StateManager()
         replies: list[str] = []
         with patch.object(config, "THINKING_MIN_MS", 20), \
                 patch.object(config, "SPEAKING_HOLD_MS", 20), \
-                patch.object(config, "WIN_CONFIRM_TIMEOUT_S", 0.2):
-            assistant = Assistant(states, windows_controller=controller)
+                patch.object(config, "POWER_CONFIRM_POST_TTS_DELAY_S", 0.01), \
+                patch.object(config, "POWER_CONFIRM_TIMEOUT_S", 0.3):
+            assistant = Assistant(
+                states,
+                windows_controller=controller,
+                eos_factory=self._always_speech_eos,
+            )
             assistant.reply.connect(replies.append)
 
             self._run_spoken_phrase(assistant, "restart my pc")
             self.assertTrue(_pump_until(lambda: len(replies) == 1))
-            self.assertTrue(_pump_until(lambda: states.state is AssistantState.IDLE))
 
-            # User starts speaking BEFORE expiry, but transcription finishes AFTER.
-            self._run_spoken_phrase(assistant, "okay")
-            now = time.monotonic()
-            assistant._listen_started_at = now - 1.0
-            assistant._pending_expires_at = now - 0.5
-            self.assertTrue(_pump_until(lambda: len(replies) == 2))
-            self.assertEqual(executed, [["shutdown.exe", "/r", "/t", "30"]])
-
-            # User starts speaking AFTER expiry -> must NOT execute.
-            self._run_spoken_phrase(assistant, "restart my pc")
-            self.assertTrue(_pump_until(lambda: len(replies) == 3))
-            self.assertTrue(_pump_until(lambda: states.state is AssistantState.IDLE))
-            self._run_spoken_phrase(assistant, "okay")
-            now = time.monotonic()
-            assistant._listen_started_at = now - 0.2
-            assistant._pending_expires_at = now - 1.0
-            self.assertTrue(_pump_until(lambda: states.state is AssistantState.IDLE))
-            self.assertEqual(len(executed), 1)
+            # Wait for auto confirmation listening, then test "yes" captured BEFORE expiry.
+            assistant._source_factory = lambda: FakeAudioSource([_pcm_block(1200)])
+            assistant.recognizer = FakeRecognizer(
+                loaded=True, stream_factory=lambda _r: FakeStream(phrases=[("phrase", "yes")]))
+            self.assertTrue(_pump_until(
+                lambda: assistant._confirm_listen_token is not None and states.state is AssistantState.LISTENING,
+                timeout=1.0,
+            ))
+            pending = assistant._power_confirm.pending
+            assistant._listen_started_at = pending.question_finished_at + 0.01
+            assistant._confirm_timeout.stop()
+            assistant.stop()
+            self.assertTrue(_pump_until(lambda: len(calls) == 1, timeout=2.0))
+            self.assertEqual(calls, ["restart:15"])
             assistant.shutdown()
 
     def test_assistant_routes_structured_llm_action(self) -> None:

@@ -10,13 +10,23 @@ class WindowsControlError(Exception):
 
 
 class ActionStatus(Enum):
-    """Deterministic outcome classification (Request -> Validate -> Execute -> Verify)."""
+    """Deterministic outcome classification (Request -> Plan -> Validate -> Execute -> Verify -> Report)."""
 
     SUCCESS = "SUCCESS"
     FAILED = "FAILED"
     PARTIAL = "PARTIAL"
     UNSUPPORTED = "UNSUPPORTED"
     NEEDS_CONFIRMATION = "NEEDS_CONFIRMATION"
+    NEEDS_USER_INTERACTION = "NEEDS_USER_INTERACTION"
+
+
+@dataclass(frozen=True)
+class TaskStep:
+    """Outcome record for a single step in a multi-step application task."""
+
+    name: str
+    status: ActionStatus
+    detail: str = ""
 
 
 @dataclass(frozen=True)

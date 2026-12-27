@@ -132,7 +132,7 @@ class WhisperRecognizerTests(unittest.TestCase):
         self.assertEqual(fake_model.calls[0]["hotwords"], config.WHISPER_HOTWORDS)
         self.assertEqual(config.WHISPER_LANGUAGE, "en")
         self.assertIn("lock my screen", fake_model.calls[0]["initial_prompt"].lower())
-        self.assertIn("lock my screen", fake_model.calls[0]["hotwords"].lower())
+        self.assertIsNone(fake_model.calls[0]["hotwords"])  # slower and echoed over hum
         self.assertEqual(fake_model.calls[0]["vad_parameters"]["min_silence_duration_ms"],
                          config.WHISPER_VAD_MIN_SILENCE_MS)
         rec.close()

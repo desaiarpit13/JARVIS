@@ -64,6 +64,28 @@ def _split_chunk(text: str, limit: int) -> list[str]:
     return chunks or [text]
 
 
+# "$V/R$" is a formula; "$5 to $10" is money, so a digit after the first $ rules it out.
+_MATH_RE = re.compile(r"\$\$?(?=[^\d\s$])([^$\n]{1,120}?)(?<=\S)\$\$?(?!\d)")
+
+
+def _speak_math(match: re.Match) -> str:
+    text = re.sub(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"\1 over \2", match.group(1))
+    text = re.sub(r"\\(?:times|cdot)\b", " times ", text)
+    text = re.sub(r"\^\{?2\}?", " squared ", text)
+    text = re.sub(r"\^\{?3\}?", " cubed ", text)
+    text = text.replace("=", " equals ").replace("/", " over ").replace("^", " to the ")
+    return re.sub(r"\s+", " ", re.sub(r"[\\{}_]", " ", text)).strip()
+
+
+def speakable(text: str) -> str:
+    """Drop the formatting a model adds, which would otherwise be read out as symbols."""
+    out = _MATH_RE.sub(_speak_math, text)
+    out = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", out)
+    out = re.sub(r"(\*\*|__|`+)(?=\S)(.+?)(?<=\S)\1", r"\2", out)
+    out = re.sub(r"(?m)^\s*(?:#{1,6}|[-*•])\s+", "", out)
+    return out if out.strip() else text
+
+
 def _split_sentences(text: str, max_chars: int = _MAX_CHUNK_CHARS,
                      first_max_chars: int | None = None) -> list[str]:
     """Split text into speakable chunks; chunk 0 can be shorter for low TTFA."""
@@ -125,6 +147,7 @@ class KokoroSpeaker:
         self._warmed = False
 
     def _synth(self, text: str):
+        text = speakable(text)
         try:
             return self._kokoro.create(
                 text,
@@ -388,6 +411,7 @@ class SapiSpeaker:
             raise TTSError("Cannot speak empty text.")
         if cancel_event is not None and cancel_event.is_set():
             return
+        cleaned = speakable(cleaned)
 
         env = os.environ.copy()
         env["JARVIS_TTS_VOICE"] = self.voice

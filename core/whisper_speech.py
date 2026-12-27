@@ -7,6 +7,7 @@ mid-sentence pauses and initial/final syllables are kept intact.
 """
 
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -18,6 +19,32 @@ from core.speech import RecognitionError, SpeechRecognizer
 log = logging.getLogger("jarvis")
 
 WHISPER_SAMPLE_RATE = 16000
+
+
+# What Whisper writes over silence and hum; it learned them from video subtitles.
+_SUBTITLE_NOISE_RE = re.compile(
+    r"^(?:thanks?(?: you)?(?: so much| very much)? for (?:watching|listening)|please (?:like and )?subscribe.*|"
+    r"subtitles? (?:by|provided by).*|see you (?:in the )?next (?:time|video)|.*amara\.org.*)$", re.IGNORECASE)
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.lower())
+
+
+def _is_not_speech(text: str, prompt: str | None) -> str:
+    """Name the reason when ``text`` was invented by the model, else return ""."""
+    words = _words(text)
+    if not words:
+        return "empty"
+    if _SUBTITLE_NOISE_RE.match(text.strip().rstrip(".!")):
+        return "subtitle_noise"
+    if len(words) >= 8 and len(set(words)) <= max(2, len(words) // 5):
+        return "repetition"
+    if prompt and len(words) >= 4 and text.count(",") >= 2:
+        # The vocabulary list read back word for word is an echo of the prompt.
+        if f" {' '.join(words)} " in f" {' '.join(_words(prompt))} ":
+            return "prompt_echo"
+    return ""
 
 
 def _is_model_cached(model_name: str, download_root: Path) -> bool:
@@ -155,6 +182,7 @@ class WhisperSpeechRecognizer:
                 hotwords=self.hotwords,
             )
             parts: list[str] = []
+            scores: list[float] = []
             for seg in segments:
                 if cancel_event is not None and cancel_event.is_set():
                     return ""
@@ -165,11 +193,16 @@ class WhisperSpeechRecognizer:
                 cleaned = seg.text.strip()
                 if cleaned:
                     parts.append(cleaned)
+                    scores.append(float(getattr(seg, "avg_logprob", 0.0)))
         except Exception as error:
             raise RecognitionError(f"Whisper transcription failed: {error}") from error
 
         latency = time.perf_counter() - t0
         text = " ".join(parts)
+        invented = _is_not_speech(text, f"{self.initial_prompt or ''} {self.hotwords or ''}") if text else ""
+        if invented:
+            log.info("Ignored a transcription that was not speech (%s)", invented)
+            text = ""
         self.last_info = {
             "model": self.model_name,
             "language": getattr(info, "language", ""),
@@ -182,7 +215,14 @@ class WhisperSpeechRecognizer:
             ),
             "latency_s": round(latency, 3),
             "peak": peak,
+            "rejected": invented,
+            "confidence": round(sum(scores) / len(scores), 2) if scores else None,
         }
+        # Numbers only: they show a quiet microphone or poor audio without recording what was said.
+        logging.getLogger("jarvis.actions").info(
+            "SPEECH audio_s=%.2f speech_s=%.2f peak=%d confidence=%s latency_s=%.2f words=%d rejected=%s",
+            self.last_info["duration_s"], self.last_info["duration_after_vad_s"], peak,
+            self.last_info["confidence"], latency, len(text.split()), invented or "no")
         log.info(
             "Whisper [%s p=%.2f] %.2fs audio -> %.2fs latency: %s",
             self.last_info["language"],

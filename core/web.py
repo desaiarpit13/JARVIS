@@ -5,6 +5,7 @@ with zero extra dependencies or API keys.
 """
 
 from html.parser import HTMLParser
+import json
 import re
 import socket
 import urllib.error
@@ -13,12 +14,25 @@ import urllib.request
 import webbrowser
 
 import config
+from core.security.credential_stripper import strip_credentials
+from core.security.injection_scanner import ThreatLevel, has_high_threat, scan_text
+from core.security.ssrf import validate_outbound_url
 from core.windows.models import ActionResult, ActionStatus
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
+
+_MAX_PAGE_BYTES = 2_000_000
+
+# The page the search site sends instead of results when it wants to see a person.
+_HUMAN_CHECK_RE = re.compile(r"anomaly-modal|complete the following challenge|g-recaptcha|h-captcha", re.IGNORECASE)
+# An encyclopedia cannot answer these, and an old article would sound like a real answer.
+_NEEDS_LIVE_RE = re.compile(
+    r"\b(?:weather|forecast|temperature|today|tonight|tomorrow|yesterday|now|current(?:ly)?|latest|recent|news|"
+    r"live|score|match|price|cost|stock|rate|open(?:ing)? hours|near(?:by| me)|traffic|release date|20[2-9]\d)\b",
+    re.IGNORECASE)
 
 _DOMAIN_RE = re.compile(
     r"^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#].*)?$",
@@ -139,6 +153,17 @@ def resolve_site_url(target: str, sites: dict[str, str] | None = None) -> str | 
     return None
 
 
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    """A public page must not be able to redirect JARVIS to an address on this PC or network."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if config.SECURITY_ENABLED and config.SECURITY_BLOCK_PRIVATE_URLS:
+            allowed, reason = validate_outbound_url(newurl)
+            if not allowed:
+                raise urllib.error.URLError(f"blocked redirect: {reason}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class WebController:
     """Live web search, page fetch, and safe browser navigation."""
 
@@ -151,7 +176,7 @@ class WebController:
         self.timeout_s = max(2.0, float(timeout_s))
         self.max_results = max(1, int(max_results))
         self._sites = dict(sites if sites is not None else config.WEB_SITES)
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or urllib.request.build_opener(_CheckedRedirects()).open
         self._browser_opener = browser_opener or webbrowser.open
 
     def open_url(self, target: str) -> ActionResult:
@@ -188,9 +213,9 @@ class WebController:
         return ActionResult(
             ok=True,
             status=ActionStatus.SUCCESS,
-            verified=True,
+            verified=False,
             message=f"Opened {label}.",
-            data={"url": url},
+            data={"url": url, "note": "handed to the default browser; page not checked"},
             execution_method="webbrowser_open",
         )
 
@@ -216,7 +241,8 @@ class WebController:
             url = f"https://www.google.com/search?q={enc}"
             label = f"Google search for {cleaned}"
         try:
-            self._browser_opener(url)
+            if not self._browser_opener(url):
+                raise OSError("Windows did not open a browser")
         except Exception as error:
             return ActionResult(
                 ok=False,
@@ -229,7 +255,7 @@ class WebController:
         return ActionResult(
             ok=True,
             status=ActionStatus.SUCCESS,
-            verified=True,
+            verified=False,
             message=f"Opened {label}.",
             data={"url": url, "query": cleaned, "engine": eng},
             execution_method="webbrowser_open",
@@ -263,7 +289,7 @@ class WebController:
         )
         try:
             with self._opener(req, timeout=self.timeout_s) as resp:
-                html_text = resp.read().decode("utf-8", errors="replace")
+                html_text = resp.read(_MAX_PAGE_BYTES).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as error:
             return ActionResult(
                 ok=False,
@@ -286,6 +312,10 @@ class WebController:
         parser = _DDGHtmlParser()
         parser.feed(html_text)
         results = parser.results[:limit]
+        if not results and _HUMAN_CHECK_RE.search(html_text):
+            # Never tried again by another route: the site has said no to programs. Wikipedia's
+            # search interface is meant for them.
+            return self._search_wikipedia(cleaned, limit)
         if not results:
             return ActionResult(
                 ok=False,
@@ -309,6 +339,43 @@ class WebController:
             execution_method="ddg_html_search",
         )
 
+    def _search_wikipedia(self, query: str, limit: int) -> ActionResult:
+        blocked = "The search site is asking for a human check, so I can't search it right now."
+        failed = ActionResult(
+            ok=False,
+            status=ActionStatus.FAILED,
+            message=f"{blocked} Say 'google {query}' and I'll open it in your browser.",
+            data={"query": query, "results": []},
+            execution_method="ddg_html_search",
+            failure_reason="search_blocked",
+        )
+        if _NEEDS_LIVE_RE.search(query):
+            return failed
+        url = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
+            "action": "query", "format": "json", "generator": "search", "gsrsearch": query,
+            "gsrlimit": min(limit, 5), "prop": "extracts", "exintro": 1, "explaintext": 1, "exsentences": 3})
+        req = urllib.request.Request(url, headers={"User-Agent": "JARVIS-desktop-assistant/1.0"})
+        try:
+            with self._opener(req, timeout=self.timeout_s) as resp:
+                pages = json.loads(resp.read(_MAX_PAGE_BYTES))["query"]["pages"].values()
+            results = [{"title": str(page["title"]), "snippet": _clean_whitespace(str(page["extract"])),
+                        "url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(page["title"].replace(" ", "_"))}
+                       for page in sorted(pages, key=lambda page: page.get("index", 99)) if page.get("extract")]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return failed
+        if not results:
+            return failed
+        summary = results[0]["snippet"]
+        return ActionResult(
+            ok=True,
+            status=ActionStatus.SUCCESS,
+            verified=True,
+            message=f"The search site wanted a human check, so this is from Wikipedia. "
+                    f"{summary[:397] + '...' if len(summary) > 400 else summary}",
+            data={"query": query, "results": results, "source": "Wikipedia"},
+            execution_method="wikipedia_search",
+        )
+
     def fetch_text(self, target: str, max_chars: int = 2500) -> ActionResult:
         """Fetch and extract readable plain text from an http(s) webpage."""
         url = resolve_site_url(target, self._sites)
@@ -320,6 +387,17 @@ class WebController:
                 execution_method="url_validation",
                 failure_reason="invalid_url",
             )
+        if config.SECURITY_ENABLED and config.SECURITY_BLOCK_PRIVATE_URLS:
+            allowed, reason = validate_outbound_url(url)
+            if not allowed:
+                return ActionResult(
+                    ok=False,
+                    status=ActionStatus.FAILED,
+                    message=f"Blocked outbound fetch: {reason}",
+                    data={"url": url},
+                    execution_method="ssrf_guard",
+                    failure_reason="ssrf_blocked",
+                )
         req = urllib.request.Request(
             url,
             headers={"User-Agent": _USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
@@ -327,7 +405,7 @@ class WebController:
         )
         try:
             with self._opener(req, timeout=self.timeout_s) as resp:
-                html_text = resp.read().decode("utf-8", errors="replace")
+                html_text = resp.read(_MAX_PAGE_BYTES).decode("utf-8", errors="replace")
         except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as error:
             return ActionResult(
                 ok=False,
@@ -349,12 +427,19 @@ class WebController:
                 execution_method="http_fetch",
                 failure_reason="empty_page",
             )
-        clipped = text[:max_chars]
+        clipped = strip_credentials(text[:max_chars])
+        findings = scan_text(clipped) if config.SECURITY_ENABLED else []
+        flagged = has_high_threat(findings, ThreatLevel.HIGH)
         return ActionResult(
             ok=True,
             status=ActionStatus.SUCCESS,
             verified=True,
             message=clipped,
-            data={"url": url, "text": clipped},
+            data={
+                "url": url,
+                "text": clipped,
+                "injection_flagged": flagged,
+                "security_findings": [f.rule for f in findings],
+            },
             execution_method="http_fetch",
         )

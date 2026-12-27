@@ -89,6 +89,28 @@ class CommandRunner:
                     failure_reason=f"invalid_arg:{arg_name}",
                 )
 
+        if spec.get("power_managed", False):
+            if spec.get("requires_confirmation", False) and not confirmed:
+                return ActionResult(
+                    ok=False,
+                    status=ActionStatus.NEEDS_CONFIRMATION,
+                    requires_confirmation=True,
+                    pending_action=ActionRequest("run_command", {"name": key, "args": dict(supplied)}),
+                    message=(f"Are you sure you want me to {spec.get('description', key).lower()}? "
+                             "Please say yes or no."),
+                    data={"command": key},
+                    execution_method="power_confirmation_gate",
+                    failure_reason="needs_confirmation",
+                )
+            return ActionResult(
+                ok=False,
+                status=ActionStatus.FAILED,
+                message=f"Power command '{key}' must be executed via PowerController.",
+                data={"command": key},
+                execution_method="safety_guard",
+                failure_reason="power_controller_required",
+            )
+
         argv = [str(part) for part in spec.get("argv", ())]
         if not argv:
             return ActionResult(

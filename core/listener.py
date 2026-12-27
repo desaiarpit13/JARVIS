@@ -33,19 +33,26 @@ class ListenSession(QThread):
     partial = Signal(str)   # words so far in the current sentence
     phrase = Signal(str)    # a completed sentence
     hint = Signal(str)      # non-fatal warning / status (e.g. near-silent mic)
+    recording_finished = Signal()  # mic closed; final transcription starting
     timed_out = Signal()    # no speech heard before auto-end timeout
     failed = Signal(str)    # readable error message
 
     def __init__(self, source, recognizer, parent: QObject | None = None,
                  auto_end: bool = False,
                  eos_detector: EndOfSpeechDetector | None = None,
-                 pre_opened: bool = False) -> None:
+                 pre_opened: bool = False,
+                 no_speech_timeout_s: float | None = None,
+                 max_utterance_s: float | None = None,
+                 silencer=None) -> None:
         super().__init__(parent)
         self.source = source
         self.recognizer = recognizer
         self.auto_end = bool(auto_end)
         self._eos = eos_detector
         self._pre_opened = bool(pre_opened)
+        self._no_speech_timeout_s = no_speech_timeout_s
+        self._max_utterance_s = max_utterance_s
+        self._silencer = silencer
         self._stop = threading.Event()
         self._cancel = threading.Event()
 
@@ -58,6 +65,14 @@ class ListenSession(QThread):
         self._cancel.set()
         self._stop.set()
 
+    def _silence(self, on: bool) -> None:
+        if self._silencer is None:
+            return
+        try:
+            self._silencer.begin() if on else self._silencer.end()
+        except Exception:
+            log.exception("Could not change the PC sound while listening")
+
     def run(self) -> None:
         try:
             self.recognizer.load()
@@ -67,6 +82,7 @@ class ListenSession(QThread):
                 self.source.open()
                 if self._stop.is_set() or self._cancel.is_set():
                     return
+            self._silence(True)
             self.mic_opened.emit()
             stream = self.recognizer.stream(self.source.sample_rate)
             is_streaming = bool(getattr(stream, "supports_streaming", True))
@@ -79,7 +95,22 @@ class ListenSession(QThread):
             )
             fed_preroll = False
             if self.auto_end:
-                eos = self._eos if self._eos is not None else EndOfSpeechDetector()
+                if self._eos is not None:
+                    eos = self._eos
+                else:
+                    eos_kwargs = {}
+                    if self._no_speech_timeout_s is not None:
+                        eos_kwargs["no_speech_timeout_s"] = self._no_speech_timeout_s
+                    if self._max_utterance_s is not None:
+                        eos_kwargs["max_utterance_s"] = self._max_utterance_s
+                    eos = EndOfSpeechDetector(**eos_kwargs)
+                # A caller's detector still has to respect the limits asked for here, such
+                # as the shorter wait while a yes or no is expected.
+                if self._eos is not None:
+                    if self._no_speech_timeout_s is not None:
+                        eos.no_speech_timeout_s = max(0.5, float(self._no_speech_timeout_s))
+                    if self._max_utterance_s is not None:
+                        eos.max_utterance_s = max(1.0, float(self._max_utterance_s))
                 eos.reset()
                 resampler = StreamingPCMResampler(self.source.sample_rate, VAD_SAMPLE_RATE)
 
@@ -164,8 +195,10 @@ class ListenSession(QThread):
                         heard_audio = True
                     self.partial.emit(words)
             self.source.close()             # mic off before the final pass
+            self._silence(False)
             if self._cancel.is_set():
                 return
+            self.recording_finished.emit()
             for data in self.source.drain():
                 text = stream.feed(data)
                 if text is not None:
@@ -186,6 +219,7 @@ class ListenSession(QThread):
             if not self._cancel.is_set():
                 self.failed.emit(f"Listening failed: {error}")
         finally:
+            self._silence(False)
             try:
                 self.source.close()
             except Exception:

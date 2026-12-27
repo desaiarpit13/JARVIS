@@ -43,7 +43,12 @@ class SuggestionEngine:
                     "Want me to open a website or search something?",
                     "Let me know if you want to search Google or YouTube.",
                 ))
-            if any(k in app for k in ("notepad", "word", "code", "vscode", "editor")):
+            if any(k in app for k in ("notepad",)):
+                return self._pick("open_notepad", (
+                    "Say write or type followed by what you want me to enter in Notepad.",
+                    "I can write, clear, or save text in Notepad whenever you're ready.",
+                ))
+            if any(k in app for k in ("word", "code", "vscode", "editor")):
                 return self._pick("open_editor", (
                     "Want me to type something into it?",
                     "Let me know when you're ready to type or save.",
@@ -118,13 +123,21 @@ class SuggestionEngine:
         if action == "open_file":
             return "Want me to read the screen or maximize the window?"
 
+        # --- Real Notepad & YouTube actions (report honestly without misleading prompts) ---
+        if action in ("notepad_write", "notepad_clear", "notepad_select_all",
+                      "notepad_save", "notepad_read", "youtube_play",
+                      "media_control", "browser_navigate", "browser_state"):
+            return ""
+
+        # --- Power operations ---
+        if action == "power_action":
+            return ""
+
         # --- Approved system commands ---
         if action == "run_command":
             cmd = str(params.get("name") or "").lower()
-            if cmd in ("lock_screen", "sleep_pc"):
+            if cmd in ("lock_screen", "sleep_pc", "hibernate_pc", "restart_pc", "shutdown_pc", "cancel_shutdown"):
                 return ""
-            if cmd in ("restart_pc", "shutdown_pc"):
-                return "Say cancel shutdown if you change your mind."
             if cmd == "battery_status":
                 pct, charging = _battery_percent(result.message)
                 if pct is not None and pct <= 25 and not charging:
@@ -171,12 +184,15 @@ class SuggestionEngine:
             act = str(params.get("action") or "").lower()
             if act in ("minimize", "show_desktop", "close"):
                 return "Want me to switch to another app or open something?"
-            if act == "maximize":
-                return "Want me to scroll or read the screen?"
+            if act in ("maximize", "fullscreen", "full_screen"):
+                return "Want me to move it to another screen or scroll?"
             return ""
 
+        if action == "move_window_to_monitor":
+            return "Want me to maximize it there or move another window?"
+
         if action == "focus_window":
-            return "Want me to maximize it or type something?"
+            return "Want me to maximize it or move it to another screen?"
 
         if action == "scroll":
             return self._pick("scroll", (

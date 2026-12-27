@@ -3,3 +3,5 @@ __pycache__/
 *.log
 assets/models/
 tools/recordings/
+# Local memory, history and traces are private
+data/

@@ -1,5 +1,7 @@
 """Read-only file and folder opening for Windows (never deletes or modifies)."""
 
+import time
+import re
 import os
 import subprocess
 from pathlib import Path
@@ -66,6 +68,46 @@ class FileManager:
             return alias_path.resolve(strict=False)
         expanded = os.path.expandvars(cleaned)
         return Path(expanded).expanduser().resolve(strict=False)
+
+    def search(self, query: str, folder: str | None = None, limit: int = 5,
+               time_limit_s: float = 8.0) -> ActionResult:
+        """Find files by name in the user's own folders. Reads names only, never contents."""
+        words = [w for w in re.findall(r"\w+", (query or "").lower()) if w not in ("the", "my", "file", "called", "named")]
+        if not words:
+            return ActionResult(ok=False, message="Which file should I look for?",
+                                execution_method="file_search", failure_reason="empty_query")
+        roots = [folder] if folder else ["desktop", "documents", "downloads", "pictures", "music", "videos"]
+        paths = [p for p in (self.resolve_path(r) for r in roots) if p is not None and p.is_dir()]
+        if not paths:
+            return ActionResult(ok=False, message=f"I could not find the folder {folder}.",
+                                execution_method="file_search", failure_reason="not_found")
+        deadline = time.monotonic() + time_limit_s
+        found: list[tuple[int, float, Path]] = []
+        complete = True
+        for root in paths:
+            for base, dirs, names in os.walk(root):
+                if time.monotonic() > deadline:
+                    complete = False
+                    break
+                dirs[:] = [d for d in dirs if not d.startswith((".", "$")) and d not in ("node_modules", "__pycache__")]
+                for name in names:
+                    low = name.lower()
+                    if all(w in low for w in words):
+                        path = Path(base) / name
+                        try:
+                            found.append((len(name), -path.stat().st_mtime, path))
+                        except OSError:
+                            continue
+        note = "" if complete else " I ran out of time before checking every folder."
+        if not found:
+            return ActionResult(ok=False, message=f"I found no file named {query}.{note}",
+                                execution_method="file_search", failure_reason="not_found")
+        best = [p for _, _, p in sorted(set(found))[:limit]]
+        more = f" and {len(found) - 1} more" if len(found) > 1 else ""
+        return ActionResult(
+            ok=True, verified=True, execution_method="file_search",
+            message=f"I found {best[0].name} in {best[0].parent.name}{more}.{note}",
+            data={"path": str(best[0]), "folder": str(best[0].parent), "matches": [str(p) for p in best]})
 
     def open_directory(self, target: str) -> ActionResult:
         """Open a common directory alias or explicit folder path in File Explorer."""

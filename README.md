@@ -60,6 +60,27 @@ Normal speech should pass 1000 without staying pegged above 32000. If nothing is
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
+These tests are mocked. To check the real PC (volume and brightness are restored; power is never used):
+
+```powershell
+.\.venv\Scripts\python.exe tests\integration\run_windows_checks.py
+```
+
+## When something goes wrong
+
+Ask "what went wrong?", or look at recent failures:
+
+```powershell
+.\.venv\Scripts\python.exe main.py --traces failed
+```
+
+`--doctor` checks the models, microphone and Ollama. `--clear-history` deletes conversations and task records.
+
+## Skills
+
+A skill is a folder in `assets/skills/` with a `SKILL.md`: phrases that start it, the permissions it needs and
+the steps to run. Skills cannot contain code or use power actions. Problems are listed by `--doctor`.
+
 ## Orb states
 
 | Colour / motion | Meaning |
@@ -80,6 +101,12 @@ Normal speech should pass 1000 without staying pegged above 32000. If nothing is
 | `core/ollama_client.py` | Local Ollama client (`jarvis:latest` — `Qwen3.5-2B` Q4_K_M) |
 | `core/tts.py` | Offline neural TTS (`Kokoro-82M` INT8 ONNX, legacy SAPI fallback) |
 | `core/windows/` | Phase 6 allowlisted Windows control |
+| `core/tools/actions.py` | Every action: arguments, permission, time limit, verification |
+| `core/planner.py`, `core/agent.py` | Split a request into ordered steps |
+| `core/skills.py` | Skill loading, checking and running |
+| `core/memory/`, `core/trace.py` | Facts, conversations and task history (SQLite, local) |
 | `core/vision/` | Phase 7 local screen capture, WinRT OCR, UI Automation, safe navigation |
 | `core/assistant.py` | Coordinator & state machine |
 | `interface/` | Orb, caption, animations |
+
+The full architecture, audit and known limits are in [docs/AUDIT.md](docs/AUDIT.md).
