@@ -1,0 +1,11 @@
+# Python 3.14 needs Qt for Python 6.10 or newer.
+# The "Essentials" package has everything used here and is much smaller than PySide6.
+PySide6-Essentials>=6.10,<7
+
+# Offline speech recognition and microphone capture
+faster-whisper>=1.2.1
+vosk>=0.3.45
+sounddevice>=0.5
+
+# Offline neural text-to-speech (Kokoro-82M ONNX)
+kokoro-onnx>=0.7.0

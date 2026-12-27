@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+*.log
+assets/models/
+tools/recordings/
